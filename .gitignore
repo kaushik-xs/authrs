@@ -44,3 +44,5 @@ coverage/
 docker-compose.yml
 
 docs/*
+# Design notes are tracked (the rest of docs/ is local-only output)
+!docs/design/
