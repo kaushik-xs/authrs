@@ -128,6 +128,7 @@ Each tenant can set a password policy with `PUT /admin/password-policy`. Every f
 {
   "minLength": 8, "maxLength": 128,
   "requireUppercase": false, "requireLowercase": false, "requireDigit": false, "requireSpecial": false,
+  "allowedSpecialCharacters": null,
   "minCharacterClasses": null,
   "disallowUserInfo": false,
   "blockCommonPasswords": true,
@@ -136,7 +137,8 @@ Each tenant can set a password policy with `PUT /admin/password-policy`. Every f
 ```
 
 - A tenant with no stored policy uses these defaults: at least 8 characters, at most 128, and the common-password blocklist (`src/services/common_passwords.txt`).
-- Signup, password reset, change password, forced change, admin reset and admin create-user all check the policy. A failing password gets a `400` whose `violations` array lists every failed rule as `{ code, message }`. Codes: `password_too_short`, `password_too_long`, `missing_uppercase`, `missing_lowercase`, `missing_digit`, `missing_special`, `insufficient_character_classes`, `common_password`, `contains_user_info`.
+- Signup, password reset, change password, forced change, admin reset and admin create-user all check the policy. A failing password gets a `400` whose `violations` array lists every failed rule as `{ code, message }`. Codes: `password_too_short`, `password_too_long`, `missing_uppercase`, `missing_lowercase`, `missing_digit`, `missing_special`, `disallowed_character`, `insufficient_character_classes`, `common_password`, `contains_user_info`.
+- `allowedSpecialCharacters` (e.g. `"!@#$%^&*-_+=?."`) limits which symbols may be used; letters and digits are always allowed, and `requireSpecial` then counts only listed symbols. Leave it unset to allow every character. It exists for input compatibility (kiosks, legacy systems) — not as SQL-injection protection: passwords are hashed with Argon2 and only the hash is stored, as a bound query parameter.
 - `enforceOnLogin`: passwords belong to the global identity, so a password set under one tenant's policy also works in the others. When a tenant has a **stored** policy, a correct password that doesn't meet it returns `passwordChangeRequired` instead of a session. This applies only to that login; other tenants are unaffected.
 - `maxAgeDays` is accepted and stored but not enforced yet.
 - Policies are cached per instance for up to 60 s. A `PUT` clears the cache only on the instance that handled it.

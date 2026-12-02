@@ -108,6 +108,25 @@ async fn admin_policy_crud_and_all_violations_reported(pool: PgPool) {
         vec!["password_too_short", "missing_uppercase", "missing_digit", "missing_special"]
     );
 
+    // Symbol allow-list: '-' is not listed, so it is rejected; the public endpoint exposes the list.
+    let (s, b) = app
+        .call("PUT", "/admin/password-policy", TENANT, Some(json!({ "allowedSpecialCharacters": "!@#" })))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, b) = app.call("GET", "/password-policy", TENANT, None).await;
+    assert_eq!(b["policy"]["allowedSpecialCharacters"], "!@#");
+    let (s, b) = app
+        .call("POST", "/admin/users", TENANT, Some(json!({
+            "email": "sym@acme.test", "password": "river-stone-42", "retypePassword": "river-stone-42"
+        })))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(codes(&b), vec!["disallowed_character"]);
+    let (s, b) = app
+        .call("PUT", "/admin/password-policy", TENANT, Some(json!({ "allowedSpecialCharacters": "!a" })))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+
     let (s, b) = app.call("DELETE", "/admin/password-policy", TENANT, None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let (_, b) = app.call("GET", "/admin/password-policy", TENANT, None).await;

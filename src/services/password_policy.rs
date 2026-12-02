@@ -13,6 +13,8 @@ const DEFAULT_MIN_LENGTH: u32 = 8;
 const DEFAULT_MAX_LENGTH: u32 = 128;
 /// Shortest name/email fragment that `disallowUserInfo` looks for (avoids matching "al").
 const MIN_USER_INFO_FRAGMENT: usize = 3;
+/// Upper bound on the `allowedSpecialCharacters` list (keeps the error message readable).
+const MAX_ALLOWED_SPECIAL_CHARS: usize = 64;
 
 static COMMON_PASSWORDS: &str = include_str!("common_passwords.txt");
 
@@ -41,9 +43,16 @@ pub struct PasswordPolicy {
     pub require_lowercase: bool,
     #[serde(default)]
     pub require_digit: bool,
-    /// Any character that is not a letter or digit (punctuation, symbols, spaces).
+    /// Any character that is not a letter or digit (punctuation, symbols, spaces). When
+    /// `allowed_special_characters` is set, only those characters count.
     #[serde(default)]
     pub require_special: bool,
+    /// Optional allow-list of special characters, e.g. `"!@#$%^&*-_+=?."`. When set, any
+    /// character that is not a letter, a digit, or in this list is rejected. Unset (default)
+    /// allows every character. For input compatibility only (kiosks, legacy systems): it is
+    /// not a security control -- passwords are hashed and never placed in SQL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_special_characters: Option<String>,
     /// "At least N of the 4 classes" (uppercase, lowercase, digit, special). 1..=4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_character_classes: Option<u8>,
@@ -72,6 +81,7 @@ impl Default for PasswordPolicy {
             require_lowercase: false,
             require_digit: false,
             require_special: false,
+            allowed_special_characters: None,
             min_character_classes: None,
             disallow_user_info: false,
             block_common_passwords: true,
@@ -120,6 +130,25 @@ impl PasswordPolicy {
                 return Err("minCharacterClasses must be between 1 and 4".into());
             }
         }
+        if let Some(allowed) = &self.allowed_special_characters {
+            if allowed.chars().count() > MAX_ALLOWED_SPECIAL_CHARS {
+                return Err(format!(
+                    "allowedSpecialCharacters may list at most {} characters",
+                    MAX_ALLOWED_SPECIAL_CHARS
+                ));
+            }
+            if allowed.chars().any(char::is_alphanumeric) {
+                return Err(
+                    "allowedSpecialCharacters must contain only symbols (letters and digits are always allowed)".into(),
+                );
+            }
+            if allowed.chars().any(char::is_control) {
+                return Err("allowedSpecialCharacters must not contain control characters".into());
+            }
+            if allowed.is_empty() && self.require_special {
+                return Err("requireSpecial cannot be satisfied when allowedSpecialCharacters is empty".into());
+            }
+        }
         Ok(())
     }
 
@@ -144,7 +173,10 @@ impl PasswordPolicy {
         let has_upper = password.chars().any(char::is_uppercase);
         let has_lower = password.chars().any(char::is_lowercase);
         let has_digit = password.chars().any(|c| c.is_ascii_digit());
-        let has_special = password.chars().any(|c| !c.is_alphanumeric());
+        let allowed_special = self.allowed_special_characters.as_deref();
+        let is_allowed_special =
+            |c: char| !c.is_alphanumeric() && allowed_special.map_or(true, |a| a.contains(c));
+        let has_special = password.chars().any(is_allowed_special);
 
         if self.require_uppercase && !has_upper {
             v.push(PolicyViolation::new(
@@ -160,6 +192,21 @@ impl PasswordPolicy {
         }
         if self.require_digit && !has_digit {
             v.push(PolicyViolation::new("missing_digit", "Password must contain at least one digit"));
+        }
+        if let Some(allowed) = allowed_special {
+            if password.chars().any(|c| !c.is_alphanumeric() && !allowed.contains(c)) {
+                v.push(PolicyViolation::new(
+                    "disallowed_character",
+                    if allowed.is_empty() {
+                        "Password may only contain letters and digits".to_string()
+                    } else {
+                        format!(
+                            "Password may only contain letters, digits and these symbols: {}",
+                            allowed
+                        )
+                    },
+                ));
+            }
         }
         if self.require_special && !has_special {
             v.push(PolicyViolation::new(
@@ -279,6 +326,30 @@ mod tests {
     }
 
     #[test]
+    fn allowed_special_characters() {
+        let p = PasswordPolicy {
+            require_special: true,
+            allowed_special_characters: Some("!@#".into()),
+            ..Default::default()
+        };
+        assert_eq!(codes(&p, "river-stone!", &Default::default()), vec!["disallowed_character"]);
+        assert!(codes(&p, "river@stone!", &Default::default()).is_empty());
+        // A disallowed symbol does not satisfy requireSpecial.
+        assert_eq!(
+            codes(&p, "river-stone9", &Default::default()),
+            vec!["disallowed_character", "missing_special"]
+        );
+        // Space is a special character too: rejected unless listed.
+        assert_eq!(codes(&p, "river stone@", &Default::default()), vec!["disallowed_character"]);
+        // Non-ASCII letters are letters, always allowed.
+        assert!(codes(&p, "rivière@stone", &Default::default()).is_empty());
+
+        let alnum_only = PasswordPolicy { allowed_special_characters: Some(String::new()), ..Default::default() };
+        assert_eq!(codes(&alnum_only, "river@stone9", &Default::default()), vec!["disallowed_character"]);
+        assert!(codes(&alnum_only, "riverstone9x", &Default::default()).is_empty());
+    }
+
+    #[test]
     fn legacy_stored_json_still_parses() {
         let p: PasswordPolicy = serde_json::from_value(serde_json::json!({
             "minLength": 10, "requireUppercase": true, "requireDigit": true, "maxAgeDays": 90
@@ -303,5 +374,16 @@ mod tests {
         assert!(bad(PasswordPolicy { min_length: 20, max_length: 10, ..Default::default() }));
         assert!(bad(PasswordPolicy { max_length: ABSOLUTE_MAX_LENGTH + 1, ..Default::default() }));
         assert!(bad(PasswordPolicy { min_character_classes: Some(5), ..Default::default() }));
+        let list = |s: &str| Some(s.to_string());
+        assert!(bad(PasswordPolicy { allowed_special_characters: list("!@a"), ..Default::default() }));
+        assert!(bad(PasswordPolicy { allowed_special_characters: list("!\n"), ..Default::default() }));
+        assert!(bad(PasswordPolicy {
+            allowed_special_characters: list(""),
+            require_special: true,
+            ..Default::default()
+        }));
+        assert!(PasswordPolicy { allowed_special_characters: list("!@# "), ..Default::default() }
+            .validate_config()
+            .is_ok());
     }
 }
