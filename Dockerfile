@@ -1,17 +1,29 @@
-# Build stage
-FROM rust:1-bookworm AS builder
+# Dependencies are compiled in their own cached layer (cargo-chef), so a code-only change
+# rebuilds just authrs, not every crate. The layer is reused until Cargo.toml/Cargo.lock change.
 
+# Base: Rust toolchain + cargo-chef
+FROM rust:1-bookworm AS chef
+RUN cargo install cargo-chef --locked
 WORKDIR /app
 
-# Copy manifests and lockfile first for better layer caching
+# Plan: reduce the manifests to a dependency "recipe" (changes only when dependencies do)
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo chef prepare --recipe-path recipe.json
 
-# Copy source and migrations
+# Build stage
+FROM chef AS builder
+
+# 1. Dependencies only: cached as long as recipe.json is unchanged
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+
+# 2. Application: copy source and migrations (embedded by sqlx::migrate!) and build app + seed
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
-
-# Build release binaries (app + seed)
-RUN cargo build --release && cargo build --release --bin seed
+RUN cargo build --release --locked --bins
 
 # Runtime stage
 FROM debian:bookworm-slim AS runtime

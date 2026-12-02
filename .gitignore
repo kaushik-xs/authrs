@@ -6,6 +6,8 @@
 .env.local
 .env.*.local
 *.pem
+# Test-only keys for the mock OAuth provider (see tests/fixtures/README.md)
+!tests/fixtures/*.pem
 
 # IDE and editors
 .idea/

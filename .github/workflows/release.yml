@@ -13,7 +13,6 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
   RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
@@ -75,6 +74,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Image name (GHCR requires lowercase)
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
       - name: Platform slug
         run: echo "PLATFORM_PAIR=${{ matrix.platform }}" | tr '/' '-' >> "$GITHUB_ENV"
 
@@ -125,6 +127,9 @@ jobs:
       contents: read
       packages: write
     steps:
+      - name: Image name (GHCR requires lowercase)
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
