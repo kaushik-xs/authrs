@@ -98,9 +98,31 @@ All tenant-scoped requests require the **X-Tenant-ID** header: a **lower snake_c
 - **Auth**: `POST /signup`, `POST /login/email-password`, `POST /login/username-password`, `POST /login/email-otp/request`, `POST /login/mobile-otp/request`, `POST /login/mobile-whatsapp-otp/request`, `POST /login/otp/verify`, `GET /oauth/:provider`, `GET /oauth/:provider/callback`
 - **MFA (authenticator app / TOTP)**: `GET /mfa/status`, `POST /mfa/enable`, `POST /mfa/verify`, `POST /mfa/validate`, `POST /mfa/disable`, `POST /mfa/backup-codes`
 - **Session**: `GET /session/validate`, `POST /session/logout`, `POST /session/logout/all`
+- **Password policy**: `GET /password-policy` (public), `GET/PUT/DELETE /admin/password-policy`
 - **Admin**: `POST /admin/users`, `GET /admin/users`, `POST /admin/groups`, …; `GET/PUT/DELETE /admin/kv_store/:group_key/:key`
 
 See **postman/Authrs-API.postman_collection.json** for a full Postman collection. Set variables: `base_url`, `tenant_id`, `session_token` (after login).
+
+## Password policy (per tenant)
+
+Each tenant can set a password policy with `PUT /admin/password-policy`. Every field is optional; omitted fields take the defaults shown, and unknown fields are rejected:
+
+```json
+{
+  "minLength": 8, "maxLength": 128,
+  "requireUppercase": false, "requireLowercase": false, "requireDigit": false, "requireSpecial": false,
+  "minCharacterClasses": null,
+  "disallowUserInfo": false,
+  "blockCommonPasswords": true,
+  "enforceOnLogin": true
+}
+```
+
+- A tenant with no stored policy uses these defaults: at least 8 characters, at most 128, and the common-password blocklist (`src/services/common_passwords.txt`).
+- Signup, password reset, change password, forced change, admin reset and admin create-user all check the policy. A failing password gets a `400` whose `violations` array lists every failed rule as `{ code, message }`. Codes: `password_too_short`, `password_too_long`, `missing_uppercase`, `missing_lowercase`, `missing_digit`, `missing_special`, `insufficient_character_classes`, `common_password`, `contains_user_info`.
+- `enforceOnLogin`: passwords belong to the global identity, so a password set under one tenant's policy also works in the others. When a tenant has a **stored** policy, a correct password that doesn't meet it returns `passwordChangeRequired` instead of a session. This applies only to that login; other tenants are unaffected.
+- `maxAgeDays` is accepted and stored but not enforced yet.
+- Policies are cached per instance for up to 60 s. A `PUT` clears the cache only on the instance that handled it.
 
 ## OAuth (Google / Microsoft)
 

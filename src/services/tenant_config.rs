@@ -5,7 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+pub use crate::services::password_policy::PasswordPolicy;
+
 const CACHE_TTL_SECS: u64 = 60;
+const PASSWORD_POLICY_GROUP: &str = "password_policy";
+const PASSWORD_POLICY_KEY: &str = "default";
 
 struct CacheEntry {
     value: KvValue,
@@ -64,9 +68,50 @@ impl TenantConfigLoader {
         Ok(v.and_then(|j| serde_json::from_value(j).ok()))
     }
 
-    pub async fn get_password_policy(&self, tenant_id: &str) -> Result<Option<PasswordPolicy>, crate::error::AppError> {
-        let v = self.get(tenant_id, "password_policy", "default").await?;
-        Ok(v.and_then(|j| serde_json::from_value(j).ok()))
+    /// The tenant's explicitly stored password policy, if any. A stored value that does not
+    /// parse is logged and treated as absent (callers then fall back to the built-in default,
+    /// never to "no rules").
+    pub async fn get_stored_password_policy(&self, tenant_id: &str) -> Result<Option<PasswordPolicy>, crate::error::AppError> {
+        let Some(v) = self.get(tenant_id, PASSWORD_POLICY_GROUP, PASSWORD_POLICY_KEY).await? else {
+            return Ok(None);
+        };
+        match serde_json::from_value::<PasswordPolicy>(v) {
+            Ok(p) => Ok(Some(p)),
+            Err(e) => {
+                tracing::error!(
+                    tenant_id,
+                    error = %e,
+                    "invalid password_policy in kv_store; falling back to built-in default"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Effective password policy: the stored one, or the built-in default.
+    pub async fn get_password_policy(&self, tenant_id: &str) -> Result<PasswordPolicy, crate::error::AppError> {
+        Ok(self.get_stored_password_policy(tenant_id).await?.unwrap_or_default())
+    }
+
+    /// Store a tenant's password policy (caller validates it first) and drop the cached copy.
+    pub async fn set_password_policy(&self, tenant_id: &str, policy: &PasswordPolicy) -> Result<(), crate::error::AppError> {
+        let value = serde_json::to_value(policy).map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
+        self.repo
+            .set(tenant_id, PASSWORD_POLICY_GROUP, PASSWORD_POLICY_KEY, &value, false)
+            .await?;
+        self.invalidate_key(tenant_id, PASSWORD_POLICY_GROUP, PASSWORD_POLICY_KEY);
+        Ok(())
+    }
+
+    /// Remove a tenant's stored password policy (reverts to the built-in default).
+    pub async fn delete_password_policy(&self, tenant_id: &str) -> Result<bool, crate::error::AppError> {
+        let deleted = self.repo.delete(tenant_id, PASSWORD_POLICY_GROUP, PASSWORD_POLICY_KEY).await?;
+        self.invalidate_key(tenant_id, PASSWORD_POLICY_GROUP, PASSWORD_POLICY_KEY);
+        Ok(deleted)
+    }
+
+    fn invalidate_key(&self, tenant_id: &str, group_key: &str, key: &str) {
+        self.cache.write().unwrap().remove(&Self::cache_key(tenant_id, group_key, key));
     }
 
     pub async fn get_session_policy(&self, tenant_id: &str) -> Result<Option<SessionPolicy>, crate::error::AppError> {
@@ -125,15 +170,6 @@ pub struct OauthConfig {
     /// tenant. Defaults to true; set false to allow only users who already have a membership.
     #[serde(default)]
     pub allow_signup: Option<bool>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PasswordPolicy {
-    pub min_length: Option<u32>,
-    pub require_uppercase: Option<bool>,
-    pub require_digit: Option<bool>,
-    pub max_age_days: Option<u32>,
 }
 
 #[derive(serde::Deserialize)]

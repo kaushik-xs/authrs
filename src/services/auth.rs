@@ -8,7 +8,8 @@ use crate::repo::{force_change_tokens::ForceChangeTokensRepo, groups::GroupsRepo
 use crate::services::mfa::MfaService;
 use crate::services::oauth::OauthProfile;
 use crate::services::session::SessionStore;
-use crate::services::tenant_config::{PasswordPolicy, TenantConfigLoader};
+use crate::services::password_policy::{PasswordContext, ABSOLUTE_MAX_LENGTH};
+use crate::services::tenant_config::TenantConfigLoader;
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -191,27 +192,50 @@ impl AuthService {
             .is_ok())
     }
 
-    fn validate_password_policy(password: &str, policy: Option<&PasswordPolicy>) -> Result<(), AppError> {
-        let Some(p) = policy else { return Ok(()); };
-        if let Some(min) = p.min_length {
-            if password.len() < min as usize {
-                return Err(AppError::BadRequest(format!(
-                    "Password must be at least {} characters",
-                    min
-                )));
-            }
+    /// Check a new password against the tenant's effective policy (stored or built-in
+    /// default). Returns every failed rule at once.
+    async fn enforce_password_policy(
+        &self,
+        tenant_id: &str,
+        password: &str,
+        ctx: &PasswordContext<'_>,
+    ) -> Result<(), AppError> {
+        let policy = self.tenant_config.get_password_policy(tenant_id).await?;
+        let violations = policy.check(password, ctx);
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::PasswordPolicy(violations))
         }
-        if p.require_uppercase == Some(true) && !password.chars().any(|c| c.is_uppercase()) {
-            return Err(AppError::BadRequest(
-                "Password must contain at least one uppercase letter".to_string(),
-            ));
+    }
+
+    /// Login-time check: does the (already verified) password still satisfy this tenant's
+    /// *explicitly stored* policy? The credential is shared across tenants, so it may have
+    /// been set under a laxer tenant, or before this tenant tightened its rules. Tenants on
+    /// the built-in default, or with `enforceOnLogin: false`, are not checked here.
+    async fn password_compliant_for_login(
+        &self,
+        tenant_id: &str,
+        password: &str,
+        user: &User,
+        identity: &Identity,
+    ) -> Result<bool, AppError> {
+        let Some(policy) = self.tenant_config.get_stored_password_policy(tenant_id).await? else {
+            return Ok(true);
+        };
+        if !policy.enforce_on_login {
+            return Ok(true);
         }
-        if p.require_digit == Some(true) && !password.chars().any(|c| c.is_ascii_digit()) {
-            return Err(AppError::BadRequest(
-                "Password must contain at least one digit".to_string(),
-            ));
+        Ok(policy.check(password, &Self::password_ctx(user, identity)).is_empty())
+    }
+
+    fn password_ctx<'a>(user: &'a User, identity: &'a Identity) -> PasswordContext<'a> {
+        PasswordContext {
+            email: identity.email.as_deref().or(user.email.as_deref()),
+            username: user.username.as_deref(),
+            first_name: identity.first_name.as_deref().or(user.first_name.as_deref()),
+            last_name: identity.last_name.as_deref().or(user.last_name.as_deref()),
         }
-        Ok(())
     }
 
     fn hash_password(&self, password: &str) -> Result<String, AppError> {
@@ -367,6 +391,10 @@ impl AuthService {
         if !effective.contains(&method) {
             return Err(AppError::Forbidden("This login method is not allowed for your account".to_string()));
         }
+        // Reject absurdly long input before hashing: Argon2 cost scales with input length.
+        if password.chars().count() > ABSOLUTE_MAX_LENGTH as usize {
+            return Err(AppError::Unauthorized("Invalid email or password".to_string()));
+        }
         // Credential lives on the identity (shared across tenants).
         let password_hash = identity
             .password_hash
@@ -377,6 +405,12 @@ impl AuthService {
             return Err(AppError::Unauthorized("Invalid email or password".to_string()));
         }
         self.identities_repo.clear_failed_attempts(identity.id).await?;
+        // Password is correct but fails this tenant's policy: require a change before a
+        // session is issued. Scoped to this login only (the global force-change flag is not
+        // set), so other tenants with laxer policies are unaffected.
+        if !self.password_compliant_for_login(tenant_id, password, user, &identity).await? {
+            return self.issue_force_change_token(tenant_id, user.id).await;
+        }
         self.finalize_login(tenant_id, user, &identity, ip, user_agent).await
     }
 
@@ -595,8 +629,13 @@ impl AuthService {
         if password != retype_password {
             return Err(AppError::BadRequest("Password and retype password do not match".to_string()));
         }
-        let policy = self.tenant_config.get_password_policy(tenant_id).await?;
-        Self::validate_password_policy(password, policy.as_ref())?;
+        let ctx = PasswordContext {
+            email: Some(email),
+            username: None,
+            first_name: Some(first_name),
+            last_name: Some(last_name),
+        };
+        self.enforce_password_policy(tenant_id, password, &ctx).await?;
         if let (Some(m), Some(c)) = (mobile, country_code) {
             if !m.trim().is_empty() && c.trim().is_empty() {
                 return Err(AppError::BadRequest(
@@ -716,14 +755,20 @@ impl AuthService {
         if new_password != retype_password {
             return Err(AppError::BadRequest("Password and retype password do not match".to_string()));
         }
-        // Password policy applies for the tenant the reset was requested under (X-Tenant-ID).
-        let policy = self.tenant_config.get_password_policy(tenant_id).await?;
-        Self::validate_password_policy(new_password, policy.as_ref())?;
         let identity_id = self
             .password_reset_tokens_repo
             .get_valid(token)
             .await?
             .ok_or_else(|| AppError::BadRequest("Invalid or expired reset token".to_string()))?;
+        // Password policy applies for the tenant the reset was requested under (X-Tenant-ID).
+        let identity = self.load_identity(identity_id).await?;
+        let ctx = PasswordContext {
+            email: identity.email.as_deref(),
+            username: None,
+            first_name: identity.first_name.as_deref(),
+            last_name: identity.last_name.as_deref(),
+        };
+        self.enforce_password_policy(tenant_id, new_password, &ctx).await?;
         let password_hash = self.hash_password(new_password)?;
         self.identities_repo.update_password(identity_id, &password_hash).await?;
         self.password_reset_tokens_repo.delete_by_token(token).await?;
@@ -742,8 +787,6 @@ impl AuthService {
         if new_password != retype_password {
             return Err(AppError::BadRequest("Password and retype password do not match".to_string()));
         }
-        let policy = self.tenant_config.get_password_policy(tenant_id).await?;
-        Self::validate_password_policy(new_password, policy.as_ref())?;
         let user = self
             .users_repo
             .get_by_id(tenant_id, user_id)
@@ -757,6 +800,8 @@ impl AuthService {
         if !self.verify_password(password_hash, current_password)? {
             return Err(AppError::Unauthorized("Current password is incorrect".to_string()));
         }
+        self.enforce_password_policy(tenant_id, new_password, &Self::password_ctx(&user, &identity))
+            .await?;
         let new_hash = self.hash_password(new_password)?;
         self.identities_repo.update_password(identity.id, &new_hash).await?;
         Ok(())
@@ -774,8 +819,6 @@ impl AuthService {
         if new_password != retype_password {
             return Err(AppError::BadRequest("Password and retype password do not match".to_string()));
         }
-        let policy = self.tenant_config.get_password_policy(tenant_id).await?;
-        Self::validate_password_policy(new_password, policy.as_ref())?;
         // NOTE: this now sets the GLOBAL credential (all tenants). Phase 5e will restrict
         // admin reset to force-change-only so a tenant admin cannot set another tenant's
         // usable password.
@@ -784,6 +827,9 @@ impl AuthService {
             .get_by_id(tenant_id, user_id)
             .await?
             .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+        let identity = self.load_identity(user.identity_id).await?;
+        self.enforce_password_policy(tenant_id, new_password, &Self::password_ctx(&user, &identity))
+            .await?;
         // The credential is shared across every tenant this identity belongs to. A tenant
         // admin may set a usable password only when the identity is single-tenant (no
         // cross-tenant blast radius). For a multi-tenant identity, only force-change is
@@ -843,14 +889,14 @@ impl AuthService {
         if new_password != retype_password {
             return Err(AppError::BadRequest("Password and retype password do not match".to_string()));
         }
-        let policy = self.tenant_config.get_password_policy(&tenant_id).await?;
-        Self::validate_password_policy(new_password, policy.as_ref())?;
-
         let user = self
             .users_repo
             .get_by_id(&tenant_id, user_id)
             .await?
             .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+        let identity = self.load_identity(user.identity_id).await?;
+        self.enforce_password_policy(&tenant_id, new_password, &Self::password_ctx(&user, &identity))
+            .await?;
 
         if let Some(valid_until) = user.access_valid_until {
             if Utc::now() > valid_until {
@@ -910,8 +956,13 @@ impl AuthService {
                 if p != r {
                     return Err(AppError::BadRequest("Password and retype password do not match".to_string()));
                 }
-                let policy = self.tenant_config.get_password_policy(tenant_id).await?;
-                Self::validate_password_policy(p, policy.as_ref())?;
+                let ctx = PasswordContext {
+                    email,
+                    username,
+                    first_name,
+                    last_name,
+                };
+                self.enforce_password_policy(tenant_id, p, &ctx).await?;
                 Some(self.hash_password(p)?)
             }
             (Some(_), None) | (None, Some(_)) => {

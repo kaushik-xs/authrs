@@ -17,6 +17,24 @@ use utoipa::openapi::{
 };
 use utoipa::openapi::{request_body::RequestBody, Required};
 
+fn password_policy_schema() -> ObjectBuilder {
+    let int = || ObjectBuilder::new().schema_type(SchemaType::new(Type::Integer));
+    let boolean = || ObjectBuilder::new().schema_type(SchemaType::new(Type::Boolean));
+    ObjectBuilder::new()
+        .description(Some("Password policy. Every field is optional; omitted fields take their defaults. Unknown fields are rejected."))
+        .property("minLength", int().description(Some("Minimum length in characters (default 8)")))
+        .property("maxLength", int().description(Some("Maximum length in characters (default 128, at most 1024)")))
+        .property("requireUppercase", boolean())
+        .property("requireLowercase", boolean())
+        .property("requireDigit", boolean())
+        .property("requireSpecial", boolean().description(Some("Any non-letter, non-digit character")))
+        .property("minCharacterClasses", int().description(Some("At least N (1-4) of uppercase, lowercase, digit, special")))
+        .property("disallowUserInfo", boolean().description(Some("Reject passwords containing the email local part, username, or name")))
+        .property("blockCommonPasswords", boolean().description(Some("Reject common passwords (default true)")))
+        .property("enforceOnLogin", boolean().description(Some("Require a change at login when the current password no longer complies (default true; stored policies only)")))
+        .property("maxAgeDays", int().description(Some("Reserved; stored but not enforced yet")))
+}
+
 fn tenant_id_param() -> Parameter {
     ParameterBuilder::new()
         .name("X-Tenant-ID")
@@ -204,6 +222,17 @@ pub fn spec() -> utoipa::openapi::OpenApi {
                             .required("newPassword")
                             .required("retypePassword"),
                     ))
+                    .build(),
+            ),
+        )
+        .path(
+            "/password-policy",
+            PathItem::new(
+                HttpMethod::Get,
+                OperationBuilder::new()
+                    .summary(Some("Get password policy"))
+                    .description(Some("Requires X-Tenant-ID. Returns { policy } — the tenant's effective password policy (stored, or the built-in default) so UIs can show the rules up front. Endpoints that set a password reject non-compliant ones with 400 and a `violations` array of { code, message }."))
+                    .parameter(tenant_id_param())
                     .build(),
             ),
         )
@@ -783,6 +812,40 @@ pub fn spec() -> utoipa::openapi::OpenApi {
             ),
         )
         .path(
+            "/admin/password-policy",
+            PathItem::new(
+                HttpMethod::Get,
+                OperationBuilder::new()
+                    .summary(Some("Get tenant password policy"))
+                    .description(Some("Requires admin. Returns { policy, configured }; configured=false means the built-in default is in effect."))
+                    .parameter(tenant_id_param())
+                    .build(),
+            ),
+        )
+        .path(
+            "/admin/password-policy",
+            PathItem::new(
+                HttpMethod::Put,
+                OperationBuilder::new()
+                    .summary(Some("Set tenant password policy"))
+                    .description(Some("Requires admin. Replaces the tenant's password policy (400 if contradictory, e.g. minLength > maxLength)."))
+                    .parameter(tenant_id_param())
+                    .request_body(json_body(password_policy_schema()))
+                    .build(),
+            ),
+        )
+        .path(
+            "/admin/password-policy",
+            PathItem::new(
+                HttpMethod::Delete,
+                OperationBuilder::new()
+                    .summary(Some("Reset tenant password policy"))
+                    .description(Some("Requires admin. Removes the stored policy; the built-in default applies."))
+                    .parameter(tenant_id_param())
+                    .build(),
+            ),
+        )
+        .path(
             "/admin/kv_store",
             PathItem::new(
                 HttpMethod::Get,
@@ -1247,7 +1310,7 @@ mod tests {
     /// update both together. (Path templates use `{param}` form as emitted by utoipa.)
     const EXPECTED_PATHS: &[&str] = &[
         "/spec", "/health", "/metrics",
-        "/signup", "/signup/verify", "/forgot-password", "/reset-password",
+        "/signup", "/signup/verify", "/forgot-password", "/reset-password", "/password-policy",
         "/login/email-password", "/login/username-password", "/login/email-otp/request",
         "/login/mobile-otp/request", "/login/mobile-whatsapp-otp/request", "/login/otp/verify",
         "/login/identity", "/login/select-tenant", "/identity/tenants",
@@ -1267,6 +1330,7 @@ mod tests {
         "/admin/groups/{group_id}/users/{user_id}", "/admin/groups/{group_id}/roles",
         "/admin/groups/{group_id}/roles/{role_id}",
         "/admin/permissions", "/admin/permissions/check", "/admin/permissions/{permission_id}",
+        "/admin/password-policy",
         "/admin/kv_store", "/admin/kv_store/{group_key}/{key}",
         "/admin/packages/sync", "/admin/packages/actions",
         "/tenants",
@@ -1281,6 +1345,13 @@ mod tests {
                 "OpenAPI spec is missing path {p}"
             );
         }
+    }
+
+    #[test]
+    fn password_policy_admin_path_has_all_methods() {
+        let spec = spec();
+        let item = &spec.paths.paths["/admin/password-policy"];
+        assert!(item.get.is_some() && item.put.is_some() && item.delete.is_some());
     }
 
     #[test]

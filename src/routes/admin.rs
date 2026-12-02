@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::api::state::AppState;
 use crate::api::tenant::TenantId;
 use crate::error::AppError;
+use crate::services::password_policy::PasswordPolicy;
 use crate::policy::domain::PermissionDocument;
 use crate::policy::engine::{authorize, AuthzRequest};
 use std::collections::HashMap;
@@ -66,6 +67,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/permissions/check", post(admin_check_permission))
         .route("/permissions/:permission_id", get(admin_get_permission))
         .route("/permissions/:permission_id", delete(admin_delete_permission))
+        .route("/password-policy", get(admin_get_password_policy))
+        .route("/password-policy", put(admin_put_password_policy))
+        .route("/password-policy", delete(admin_delete_password_policy))
         .route("/kv_store", get(admin_kv_list))
         .route("/kv_store/:group_key/:key", get(admin_kv_get))
         .route("/kv_store/:group_key/:key", put(admin_kv_put))
@@ -917,6 +921,57 @@ async fn admin_check_permission(
 
 fn is_allowed(req: &AuthzRequest, policy_set: &cedar_policy::PolicySet, schema: &cedar_policy::Schema) -> bool {
     matches!(authorize(req, policy_set, schema), cedar_policy::Decision::Allow)
+}
+
+/// The tenant's effective password policy; `configured` is false when it is the built-in
+/// default (no stored policy).
+async fn admin_get_password_policy(
+    State(state): State<Arc<AppState>>,
+    tenant_id: TenantId,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let stored = state
+        .tenant_state
+        .tenant_config
+        .get_stored_password_policy(&tenant_id.0)
+        .await?;
+    let configured = stored.is_some();
+    Ok(Json(serde_json::json!({
+        "policy": stored.unwrap_or_default(),
+        "configured": configured,
+    })))
+}
+
+/// Replace the tenant's password policy. Omitted fields take their defaults; unknown fields
+/// are rejected. Applies to passwords set from now on, and (with `enforceOnLogin`) prompts
+/// users whose current password does not comply to change it at their next login.
+async fn admin_put_password_policy(
+    State(state): State<Arc<AppState>>,
+    tenant_id: TenantId,
+    Json(policy): Json<PasswordPolicy>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    policy.validate_config().map_err(AppError::BadRequest)?;
+    state
+        .tenant_state
+        .tenant_config
+        .set_password_policy(&tenant_id.0, &policy)
+        .await?;
+    Ok(Json(serde_json::json!({ "policy": policy, "configured": true })))
+}
+
+/// Remove the tenant's stored password policy, reverting to the built-in default.
+async fn admin_delete_password_policy(
+    State(state): State<Arc<AppState>>,
+    tenant_id: TenantId,
+) -> Result<Json<serde_json::Value>, AppError> {
+    state
+        .tenant_state
+        .tenant_config
+        .delete_password_policy(&tenant_id.0)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "policy": PasswordPolicy::default(),
+        "configured": false,
+    })))
 }
 
 async fn admin_kv_list() -> &'static str {

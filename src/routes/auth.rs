@@ -40,6 +40,17 @@ pub fn password_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/forgot-password", post(forgot_password))
         .route("/reset-password", post(reset_password))
+        .route("/password-policy", get(get_password_policy))
+}
+
+/// Public: the tenant's effective password policy, so signup / reset / change-password
+/// screens can show the rules before the user submits.
+async fn get_password_policy(
+    State(state): State<Arc<AppState>>,
+    tenant_id: TenantId,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let policy = state.tenant_state.tenant_config.get_password_policy(&tenant_id.0).await?;
+    Ok(Json(serde_json::json!({ "policy": policy })))
 }
 
 pub fn router() -> Router<Arc<AppState>> {

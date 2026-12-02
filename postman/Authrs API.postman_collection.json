@@ -427,6 +427,19 @@
           }
         },
         {
+          "name": "Get password policy",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Tenant-ID",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": "{{baseUrl}}/password-policy"
+          }
+        },
+        {
           "name": "Check email availability",
           "request": {
             "method": "POST",
@@ -1678,6 +1691,70 @@
             ],
             "url": "{{baseUrl}}/admin/packages/actions",
             "description": "List all registered packages with their tables and actions. Returns { packages: [{ packageId, tables: [...], actions: [...] }] } sorted by packageId."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Admin \u2014 Password Policy",
+      "item": [
+        {
+          "name": "Get password policy (admin)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Tenant-ID",
+                "value": "{{tenantId}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sessionToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/admin/password-policy"
+          }
+        },
+        {
+          "name": "Set password policy",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "X-Tenant-ID",
+                "value": "{{tenantId}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sessionToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"minLength\": 12,\n  \"requireUppercase\": true,\n  \"requireLowercase\": true,\n  \"requireDigit\": true,\n  \"requireSpecial\": false,\n  \"disallowUserInfo\": true,\n  \"blockCommonPasswords\": true,\n  \"enforceOnLogin\": true\n}"
+            },
+            "url": "{{baseUrl}}/admin/password-policy"
+          }
+        },
+        {
+          "name": "Delete password policy",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-Tenant-ID",
+                "value": "{{tenantId}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{sessionToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/admin/password-policy"
           }
         }
       ]

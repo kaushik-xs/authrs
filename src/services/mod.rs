@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod tenant_config;
+pub mod password_policy;
 pub mod otp;
 pub mod session;
 pub mod rate_limit;

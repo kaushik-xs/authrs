@@ -20,6 +20,9 @@ pub enum AppError {
     TooManyRequests(String),
     /// Invalid query/filter input (e.g. malformed RSQL). Maps to HTTP 422.
     Validation(String),
+    /// New password fails the tenant's password policy. Maps to HTTP 400 with the full list
+    /// of failed rules in `violations`.
+    PasswordPolicy(Vec<crate::services::password_policy::PolicyViolation>),
     Internal(String),
 }
 
@@ -35,6 +38,10 @@ impl Display for AppError {
             AppError::AccessExpired(s) => write!(f, "Access expired: {}", s),
             AppError::TooManyRequests(s) => write!(f, "Rate limit: {}", s),
             AppError::Validation(s) => write!(f, "Validation error: {}", s),
+            AppError::PasswordPolicy(v) => {
+                let msgs: Vec<&str> = v.iter().map(|x| x.message.as_str()).collect();
+                write!(f, "Bad request: {}", msgs.join("; "))
+            }
             AppError::Internal(s) => write!(f, "Internal error: {}", s),
         }
     }
@@ -47,6 +54,8 @@ impl std::error::Error for AppError {}
 struct ErrorBody {
     error: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    violations: Option<Vec<crate::services::password_policy::PolicyViolation>>,
 }
 
 impl IntoResponse for AppError {
@@ -61,13 +70,22 @@ impl IntoResponse for AppError {
             AppError::AccessExpired(_) => (StatusCode::FORBIDDEN, "access_expired"),
             AppError::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             AppError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_filter"),
+            // Kept as "bad_request" so existing clients matching on the code keep working;
+            // the per-rule detail is in `violations`.
+            AppError::PasswordPolicy(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        let message = self.to_string();
+        let violations = match self {
+            AppError::PasswordPolicy(v) => Some(v),
+            _ => None,
         };
         (
             status,
             Json(ErrorBody {
                 error: code.to_string(),
-                message: self.to_string(),
+                message,
+                violations,
             }),
         )
             .into_response()
