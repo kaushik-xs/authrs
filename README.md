@@ -60,6 +60,23 @@ docker compose up -d
 
 On Linux, uncomment the `extra_hosts` block for the app in `docker-compose.yml` so `host.docker.internal` resolves. Migrations run at app startup.
 
+## Releasing (GHCR image)
+
+Pushing a version tag publishes a multi-arch image (linux/amd64 + linux/arm64) to
+`ghcr.io/kaushik-xs/authrs` via `.github/workflows/release.yml`:
+
+```bash
+# Cargo.toml `version` must match the tag (without the "v"), or the release fails.
+git tag v0.1.12 && git push origin v0.1.12
+```
+
+The workflow runs the test suite against a Postgres service, then builds each architecture on a
+native runner and publishes the tags `0.1.12`, `0.1`, `latest` and `sha-<short>`.
+
+```bash
+docker pull ghcr.io/kaushik-xs/authrs:0.1.12
+```
+
 ## Publishing to Docker Hub (public image)
 
 1. Log in to Docker Hub (one-time):
